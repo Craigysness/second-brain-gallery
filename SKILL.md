@@ -60,7 +60,7 @@ If the user asks for one of those unsupported device actions, tell them clearly 
 
 ## Original Author Notes & Discovered Rules (Preserved)
 
-<!-- Original frontmatter preserved for history:
+<!-- Modified from https://github.com/uussnn/second-brain (Apache 2.0) in 2026 for Google AI Edge Gallery compatibility (unquoted frontmatter, English instructions, run_js contract, token/reply rules). Original frontmatter preserved for history:
 name: "second-brain"
 version: "4.1.0"
 description: "Полностью автономный, оффлайн-менеджер знаний на базе PARA. Организует заметки, выполняет векторный поиск и синтезирует информацию."
