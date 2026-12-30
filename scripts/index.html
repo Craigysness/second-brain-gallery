@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Second Brain Bridge</title>
+    <!-- C-2 FIX: Локальная оффлайн-зависимость вместо CDN Cloudflare -->
+    <script src="vendor/sql-wasm.js"></script>
+</head>
+<body>
+    <script>
+        console.log("Second Brain WebView Bridge v4.1.0 Initialized");
+        let db;
+
+        // =====================================================================
+        // Система Persistent Memory: Сохранение БД в IndexedDB
+        // C-4 FIX: Полная обработка ошибок с reject + onerror
+        // =====================================================================
+        async function saveDatabase(dbBinary) {
+            return new Promise((resolve, reject) => {
+                const request = indexedDB.open("SecondBrainDB", 1);
+                request.onerror = () => reject(new Error("[IndexedDB] Failed to open database for writing."));
+                request.onupgradeneeded = (e) => e.target.result.createObjectStore("sqlite", { keyPath: "id" });
+                request.onsuccess = (e) => {
+                    const idb = e.target.result;
+                    const tx = idb.transaction("sqlite", "readwrite");
+                    tx.onerror = () => reject(new Error("[IndexedDB] Write transaction failed (possible storage overflow)."));
+                    tx.objectStore("sqlite").put({ id: 1, data: dbBinary });
+                    tx.oncomplete = () => resolve();
+                };
+            });
+        }
+
+        // Система Persistent Memory: Загрузка БД
+        // C-4 FIX: Полная обработка ошибок с reject + onerror
+        async function loadDatabase() {
+            return new Promise((resolve, reject) => {
+                const request = indexedDB.open("SecondBrainDB", 1);
+                request.onerror = () => reject(new Error("[IndexedDB] Failed to open database for reading."));
+                request.onupgradeneeded = (e) => e.target.result.createObjectStore("sqlite", { keyPath: "id" });
+                request.onsuccess = (e) => {
+                    const idb = e.target.result;
+                    const tx = idb.transaction("sqlite", "readonly");
+                    tx.onerror = () => reject(new Error("[IndexedDB] Read transaction failed."));
+                    const getReq = tx.objectStore("sqlite").get(1);
+                    getReq.onsuccess = () => resolve(getReq.result ? getReq.result.data : null);
+                    getReq.onerror = () => resolve(null);
+                };
+            });
+        }
+
+        // Инициализация
+        // C-2 FIX: Локальный путь к WASM-бинарнику вместо CDN
+        // Gallery FIX: Оборачиваем в dbReady Promise, чтобы исключить race condition при вызове run_js
+        const dbReady = initSqlJs({ locateFile: file => `vendor/${file}` }).then(async function(SQL) {
+            const savedData = await loadDatabase();
+            db = savedData ? new SQL.Database(savedData) : new SQL.Database();
+            db.run("CREATE TABLE IF NOT EXISTS memory (id INTEGER PRIMARY KEY, category TEXT, content TEXT, tags TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP);");
+            console.log(savedData ? "Persistent Memory restored." : "New DB created.");
+            return db;
+        }).catch(function(err) {
+            console.error("[FATAL] SQLite WASM initialization failed:", err);
+            throw err;
+        });
+
+        // =====================================================================
+        // Глобальный оркестратор инструментов
+        // =====================================================================
+        window.onToolCall = async function(toolName, parameters) {
+            try {
+                await dbReady;
+            } catch (initErr) {
+                return JSON.stringify({ error: "SQLite WASM initialization failed: " + initErr.message });
+            }
+            if (!db) return JSON.stringify({ error: "Memory database is not initialized." });
+
+            try {
+                const args = typeof parameters === 'string' ? JSON.parse(parameters) : (parameters || {});
+
+                const rawTool = String(toolName || '').trim().toLowerCase();
+                const TOOL_ALIASES = {
+                    save_to_para: 'save_to_para',
+                    save_para: 'save_to_para',
+                    save: 'save_to_para',
+                    save_note: 'save_to_para',
+                    save_memory: 'save_to_para',
+                    add_note: 'save_to_para',
+                    store_note: 'save_to_para',
+                    store_memory: 'save_to_para',
+                    retrieve_memory: 'retrieve_memory',
+                    retrieve: 'retrieve_memory',
+                    search_memory: 'retrieve_memory',
+                    search: 'retrieve_memory',
+                    find_memory: 'retrieve_memory',
+                    get_memory: 'retrieve_memory',
+                    query_memory: 'retrieve_memory',
+                    read_memory: 'retrieve_memory'
+                };
+                toolName = TOOL_ALIASES[rawTool] || rawTool;
+
+                // ==== save_to_para ====
+                if (toolName === 'save_to_para') {
+                    const allowedCategories = ["Projects", "Areas", "Resources", "Archives"];
+                    if (!args.category || !allowedCategories.includes(args.category)) {
+                        return JSON.stringify({ error: `Invalid category "${args.category}". Must be one of: ${allowedCategories.join(", ")}.` });
+                    }
+                    if (!args.content || typeof args.content !== 'string') {
+                        return JSON.stringify({ error: "save_to_para requires a non-empty string 'content'." });
+                    }
+                    const tagsStr = args.tags && Array.isArray(args.tags) ? args.tags.join(',') : '';
+                    db.run("INSERT INTO memory (category, content, tags) VALUES (?,?,?)", [args.category, args.content, tagsStr]);
+                    const idRes = db.exec("SELECT last_insert_rowid()");
+                    const savedId = (idRes.length > 0 && idRes[0].values.length > 0) ? idRes[0].values[0][0] : null;
+                    try {
+                        await saveDatabase(db.export()); // Синхронизируем с диском
+                    } catch (persistErr) {
+                        // C-4: Данные сохранены в in-memory DB, но не персистированы
+                        return JSON.stringify({
+                            result: JSON.stringify({
+                                ok: false,
+                                saved_in_ram: true,
+                                id: savedId,
+                                category: args.category,
+                                tags: args.tags || [],
+                                error: persistErr.message
+                            })
+                        });
+                    }
+                    // Tiny confirmation payload: avoids echoing full body back into context (cuts tokens, prevents repetition stutter).
+                    return JSON.stringify({
+                        result: JSON.stringify({
+                            ok: true,
+                            id: savedId,
+                            category: args.category,
+                            tags: Array.isArray(args.tags) ? args.tags : [],
+                            chars: args.content.length,
+                            note: "Saved to SQLite. Do NOT call retrieve_memory to verify or re-copy the full text."
+                        })
+                    });
+                }
+
+                // ==== retrieve_memory ====
+                // C-1 FIX: Параметризированный SQL-запрос. Raw-интерполяция полностью удалена.
+                if (toolName === 'retrieve_memory') {
+                    if (!args.query || typeof args.query !== 'string') {
+                        return JSON.stringify({ error: "retrieve_memory requires a non-empty string 'query'." });
+                    }
+                    const searchTerm = `%${args.query}%`;
+                    const useCatFilter = (args.category_filter && args.category_filter !== "All");
+                    const sql = useCatFilter
+                        ? "SELECT id, category, content, tags, timestamp FROM memory WHERE (content LIKE ? OR tags LIKE ?) AND category = ? ORDER BY timestamp DESC LIMIT 3"
+                        : "SELECT id, category, content, tags, timestamp FROM memory WHERE (content LIKE ? OR tags LIKE ?) ORDER BY timestamp DESC LIMIT 3";
+                    const params = useCatFilter
+                        ? [searchTerm, searchTerm, args.category_filter]
+                        : [searchTerm, searchTerm];
+
+                    const results = db.exec(sql, params);
+
+                    if (results.length === 0) {
+                        return JSON.stringify({ result: `No memories found matching "${args.query}".` });
+                    }
+
+                    const MAX_PREVIEW_CHARS = 1000;
+                    const rows = results[0].values.map(row => {
+                        const rawText = String(row[2] || "");
+                        const preview = rawText.length > MAX_PREVIEW_CHARS
+                            ? rawText.slice(0, MAX_PREVIEW_CHARS) + "..."
+                            : rawText;
+                        return {
+                            id: row[0],
+                            category: row[1],
+                            content: preview,
+                            tags: row[3],
+                            date: row[4]
+                        };
+                    });
+                    return JSON.stringify({ result: JSON.stringify(rows) });
+                }
+
+                // ==== create_calendar_event ====
+                // W-3 FIX: Каноническая форма Intent URI (недоступно в sandbox Google AI Edge Gallery)
+                if (toolName === 'create_calendar_event') {
+                    return JSON.stringify({
+                        error: "create_calendar_event is not supported for imported third-party skills in Google AI Edge Gallery (WebView blocks intent: navigation and run_intent is restricted to built-in skills). Save the event details with save_to_para instead."
+                    });
+                }
+
+                // ==== create_contact ====
+                // W-4 FIX: Полные системные ключи Android Contacts Provider (недоступно в sandbox Google AI Edge Gallery)
+                if (toolName === 'create_contact') {
+                    return JSON.stringify({
+                        error: "create_contact is not supported for imported third-party skills in Google AI Edge Gallery (WebView blocks intent: navigation and create_contact is not in IntentHandler). Save the contact details with save_to_para instead."
+                    });
+                }
+
+                // ==== set_alarm ====
+                if (toolName === 'set_alarm') {
+                    return JSON.stringify({
+                        error: "set_alarm is not supported for imported third-party skills in Google AI Edge Gallery (WebView blocks intent: navigation and set_alarm is not in IntentHandler). Save the reminder details with save_to_para instead."
+                    });
+                }
+
+                // ==== send_sms ====
+                if (toolName === 'send_sms') {
+                    return JSON.stringify({
+                        error: "send_sms is not supported for imported third-party skills in Google AI Edge Gallery (WebView blocks intent: navigation and run_intent is restricted to built-in skills)."
+                    });
+                }
+
+                // ==== device_control ====
+                if (toolName === 'device_control') {
+                    return JSON.stringify({
+                        error: "device_control is not supported for imported third-party skills in Google AI Edge Gallery (WebView blocks intent: navigation and device_control is not in IntentHandler)."
+                    });
+                }
+
+                // ==== evolve_code ====
+                // C-3 FIX: Обработчик для самоэволюции агента (недоступно в read-only sandbox Google AI Edge Gallery)
+                if (toolName === 'evolve_code') {
+                    return JSON.stringify({
+                        error: "evolve_code is not supported in Google AI Edge Gallery (imported skill files are read-only from the WebView sandbox and there is no host EVOLVE handler)."
+                    });
+                }
+
+            } catch (e) {
+                return JSON.stringify({ error: e && e.message ? e.message : String(e) });
+            }
+            return JSON.stringify({ error: "Unknown tool: " + toolName });
+        };
+
+        // =====================================================================
+        // Google AI Edge Gallery JS Skill Entrypoint (run_js contract)
+        // Expects JSON string in `data`, e.g.:
+        //   {"tool":"save_to_para","category":"Projects","content":"...","tags":["a"]}
+        //   {"tool":"retrieve_memory","query":"...","category_filter":"All"}
+        // Returns JSON string with {"result": "..."} or {"error": "..."}.
+        // Includes a forgiving fallback parser for malformed JSON emitted by
+        // small on-device models (e.g., unescaped quotes/newlines inside content).
+        // =====================================================================
+        function parseToolPayload(raw) {
+            if (typeof raw !== 'string') return raw || {};
+            const text = raw.trim();
+            if (!text) return {};
+            try {
+                return JSON.parse(text);
+            } catch (parseErr) {
+                console.warn("[parseToolPayload] Standard JSON.parse failed, trying fallback:", parseErr.message);
+                const result = {};
+                const pick = (key) => {
+                    const m = text.match(new RegExp(`"${key}"\\s*:\\s*"([^"]*)"`));
+                    return m ? m[1] : undefined;
+                };
+                result.tool = pick("tool") || pick("toolName") || pick("action");
+                const category = pick("category");
+                if (category) result.category = category;
+                const query = pick("query");
+                if (query) result.query = query;
+                const categoryFilter = pick("category_filter");
+                if (categoryFilter) result.category_filter = categoryFilter;
+
+                // Extract raw `content` up to `","tags":` or `"}` even with unescaped inner quotes
+                const contentStart = text.search(/"content"\s*:\s*"/);
+                if (contentStart !== -1) {
+                    const afterKey = text.slice(contentStart).replace(/^"content"\s*:\s*"/, "");
+                    const tagsMarker = afterKey.search(/"\s*,\s*"tags"\s*:/);
+                    const endBrace = afterKey.lastIndexOf('"}');
+                    const rawContent = tagsMarker !== -1
+                        ? afterKey.slice(0, tagsMarker)
+                        : (endBrace !== -1 ? afterKey.slice(0, endBrace) : afterKey);
+                    result.content = rawContent
+                        .replace(/\\n/g, "\n")
+                        .replace(/\\r/g, "\r")
+                        .replace(/\\t/g, "\t")
+                        .replace(/\\"/g, '"')
+                        .replace(/\\\\/g, "\\");
+                }
+
+                const tagsMatch = text.match(/"tags"\s*:\s*\[([^\]]*)\]/);
+                if (tagsMatch) {
+                    result.tags = tagsMatch[1]
+                        .split(",")
+                        .map(s => s.trim().replace(/^["']|["']$/g, ""))
+                        .filter(Boolean);
+                }
+
+                if (!result.tool) throw parseErr;
+                return result;
+            }
+        }
+
+        window['ai_edge_gallery_get_result'] = async (data, secret) => {
+            try {
+                const payload = parseToolPayload(data);
+                const toolName = payload.tool || payload.toolName || payload.action;
+                if (!toolName) {
+                    return JSON.stringify({
+                        error: "Missing 'tool' field in data. Use 'save_to_para' or 'retrieve_memory'."
+                    });
+                }
+                const params = payload.parameters || payload.args || payload;
+                return await window.onToolCall(toolName, params);
+            } catch (e) {
+                console.error("[ai_edge_gallery_get_result] Error:", e);
+                return JSON.stringify({ error: `Failed: ${e && e.message ? e.message : String(e)}` });
+            }
+        };
+    </script>
+</body>
+</html>
